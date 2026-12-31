@@ -1,0 +1,321 @@
+name: ci
+
+# CI: 이미지 빌드 → 취약점 검사 → GHCR push → ACR 로 복사 → 배포 저장소(aws-3-deploy)의 이미지 태그 갱신
+# CD는 AKS 의 ArgoCD가 배포 저장소 변경을 감지해서 반영한다 (이 워크플로는 클러스터에 접근하지 않음)
+#
+#   PR (dev, main)  : 빌드 + Trivy 검사만 (push 없음)
+#   push (main)     : 빌드 + Trivy 검사 → GHCR push → ACR 복사 → values-aks.yaml image.tag 커밋
+#
+# DR 대시보드는 AWS 장애 때 써야 하므로 AWS(ECR)를 쓰지 않는다
+#
+# 필요한 설정 (Settings > Secrets and variables > Actions)
+#   vars.AZURE_ACR_PUSH_CLIENT_ID ACR push 용 관리 ID 의 client ID (이 저장소의 main 브랜치를 신뢰해야 한다)
+#   vars.AZURE_TENANT_ID          Azure tenant ID
+#   vars.AZURE_SUBSCRIPTION_ID    Azure subscription ID
+#   vars.DEPLOY_ENABLED           aws-3-deploy 에 apps/dr-web 차트가 생기면 true
+#   secrets.DEPLOY_REPO_SSH_KEY   aws-3-deploy 의 Deploy key(쓰기 허용) 개인 키
+on:
+  pull_request:
+    branches: [dev, main]
+    paths-ignore: ["**.md"]
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+# PR 은 새 커밋이 오면 이전 실행 취소, main 은 순서대로 하나씩 (태그 커밋 순서 보장)
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  REPOSITORY: aws-3-dr-web # ACR 저장소 이름
+  GHCR_REPOSITORY: aws-3-final-project/aws-3-dr-web
+  ACR_NAME: kdt6aws3finalprodacr
+  DEPLOY_REPO: aws-3-final-project/aws-3-deploy
+  VALUES_FILE: apps/dr-web/values-aks.yaml
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # 태그 = 커밋 short SHA (불변 태그, 어떤 커밋이 떠 있는지 바로 추적 가능)
+      - id: meta
+        run: |
+          echo "tag=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # 이미지 빌드 전에 lint 로 빨리 실패시킨다 (빌드 자체는 Dockerfile 안에서 npm run build)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+
+      # AKS 노드가 linux/amd64 라 CI 는 amd64 만 빌드한다
+      # 검사 전에는 push 하지 않도록 로컬 docker 에 load 만 한다
+      - name: docker build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: local/web:${{ steps.meta.outputs.tag }}
+          build-args: VERSION=${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # CRITICAL 취약점(수정 버전이 있는 것)이 있으면 실패 → push · 배포 안 됨
+      - name: trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/web:${{ steps.meta.outputs.tag }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+  # 빌드와 검사를 통과한 main 커밋만 GHCR 에 push 한다. ACR 은 아래 job 이 여기서 복사해 간다
+  # 레이어는 build job 이 gha 캐시에 올려 두었으므로 다시 빌드해도 캐시에서 바로 나온다 (같은 이미지)
+  # PR 코드가 도는 build job 에는 GHCR 쓰기 권한을 주지 않으려고 job 을 나눴다
+  push:
+    name: push to GHCR
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # GHCR push
+    outputs:
+      tag: ${{ needs.build.outputs.tag }}
+      digest: ${{ steps.check.outputs.digest || steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # GHCR 은 태그를 덮어쓸 수 있어서, 같은 커밋으로 다시 실행하면 기존 이미지를 그대로 쓴다
+      - id: check
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+
+          # GHCR 태그의 digest 를 출력한다. 태그가 없으면 빈 값
+          # "없음"은 404 + MANIFEST_UNKNOWN / NAME_UNKNOWN 뿐이다. 인증 · 네트워크 등 다른 오류는 모두 실패
+          ghcr_digest() {
+            local token status digest code
+            token=$(printf 'user = "%s:%s"' "$GITHUB_ACTOR" "$GHCR_TOKEN" | curl -fsS --retry 3 --max-time 30 -K - \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:$GHCR_REPOSITORY:pull" | jq -er .token) \
+              || fail "GHCR 토큰을 받지 못했습니다"
+            status=$(printf 'Authorization: Bearer %s' "$token" | curl -sS --retry 3 --max-time 30 \
+              -H @- \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+              -H 'Accept: application/vnd.oci.image.index.v1+json' \
+              -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+              -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json' \
+              -D "$RUNNER_TEMP/ghcr-headers" -o "$RUNNER_TEMP/ghcr-body" -w '%{http_code}' \
+              "https://ghcr.io/v2/$GHCR_REPOSITORY/manifests/$TAG") \
+              || fail "GHCR 에 연결하지 못했습니다"
+            case "$status" in
+              200)
+                digest=$(tr -d '\r' < "$RUNNER_TEMP/ghcr-headers" \
+                  | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
+                [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "GHCR 응답에 digest 가 없습니다"
+                echo "$digest"
+                ;;
+              404)
+                code=$(jq -r '.errors[0].code // empty' "$RUNNER_TEMP/ghcr-body") || code=""
+                case "$code" in
+                  MANIFEST_UNKNOWN | NAME_UNKNOWN) ;;
+                  *) fail "GHCR 이 예상하지 못한 404 를 반환했습니다 (code: ${code:-없음})" ;;
+                esac
+                ;;
+              *) fail "GHCR 태그 조회에 실패했습니다 (HTTP $status)" ;;
+            esac
+          }
+
+          IMAGE="ghcr.io/$GHCR_REPOSITORY:$TAG"
+          DIGEST=$(ghcr_digest)
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          if [ -z "$DIGEST" ]; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          else
+            echo "### already exists \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - if: steps.check.outputs.digest == ''
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # build job 과 같은 입력(context · platform · build-args · labels)이라 전부 캐시에서 나온다
+      - if: steps.check.outputs.digest == ''
+        id: push
+        name: push to GHCR
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.check.outputs.image }}
+          build-args: VERSION=${{ needs.build.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+
+      - if: steps.check.outputs.digest == ''
+        env:
+          IMAGE: ${{ steps.check.outputs.image }}
+        run: echo "### pushed \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # GHCR 이미지를 Azure ACR 에 그대로 복사한다 (다시 빌드하지 않으므로 digest 가 같다)
+  copy-to-acr:
+    name: copy to ACR
+    needs: push
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10 # main 실행은 하나씩 돌아서, 여기서 오래 멈추면 다음 배포가 밀린다
+    permissions:
+      contents: read
+      packages: read # GHCR 이미지 읽기
+      id-token: write # Azure OIDC. 관리 ID 는 main 브랜치만 신뢰한다
+    steps:
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_ACR_PUSH_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: copy image from GHCR to ACR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACR_REGISTRY: ${{ env.ACR_NAME }}.azurecr.io
+          TAG: ${{ needs.push.outputs.tag }}
+          SOURCE_DIGEST: ${{ needs.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+
+          # ACR 태그의 digest 를 출력한다. 태그가 없으면 빈 값
+          # "없음"은 404 + MANIFEST_UNKNOWN / NAME_UNKNOWN 뿐이다. 인증 · 네트워크 등 다른 오류는 모두 실패
+          acr_digest() {
+            local token status digest code
+            token=$(printf '%s' "$ACR_TOKEN" | curl -fsS --retry 3 --max-time 30 \
+              "https://$ACR_REGISTRY/oauth2/token" \
+              --data-urlencode grant_type=refresh_token \
+              --data-urlencode "service=$ACR_REGISTRY" \
+              --data-urlencode "scope=repository:$REPOSITORY:pull" \
+              --data-urlencode refresh_token@- | jq -er .access_token) \
+              || fail "ACR 토큰을 받지 못했습니다"
+            status=$(printf 'Authorization: Bearer %s' "$token" | curl -sS --retry 3 --max-time 30 \
+              -H @- \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+              -H 'Accept: application/vnd.oci.image.index.v1+json' \
+              -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+              -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json' \
+              -D "$RUNNER_TEMP/acr-headers" -o "$RUNNER_TEMP/acr-body" -w '%{http_code}' \
+              "https://$ACR_REGISTRY/v2/$REPOSITORY/manifests/$TAG") \
+              || fail "ACR 에 연결하지 못했습니다"
+            case "$status" in
+              200)
+                digest=$(tr -d '\r' < "$RUNNER_TEMP/acr-headers" \
+                  | awk 'tolower($1) == "docker-content-digest:" { print $2 }')
+                [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "ACR 응답에 digest 가 없습니다"
+                echo "$digest"
+                ;;
+              404)
+                code=$(jq -r '.errors[0].code // empty' "$RUNNER_TEMP/acr-body") || code=""
+                case "$code" in
+                  MANIFEST_UNKNOWN | NAME_UNKNOWN) ;;
+                  *) fail "ACR 이 예상하지 못한 404 를 반환했습니다 (code: ${code:-없음})" ;;
+                esac
+                ;;
+              *) fail "ACR 태그 조회에 실패했습니다 (HTTP $status)" ;;
+            esac
+          }
+
+          # OIDC 로그인으로 받은 임시 토큰. 레지스트리 비밀번호나 키는 쓰지 않는다
+          ACR_TOKEN=$(az acr login --name "$ACR_NAME" --expose-token --query accessToken --output tsv)
+          echo "::add-mask::$ACR_TOKEN"
+
+          ACR_IMAGE="$ACR_REGISTRY/$REPOSITORY:$TAG"
+          # ACR 에는 태그 덮어쓰기 금지 설정이 없어서, 이미 있는 태그는 여기서 직접 막는다
+          ACR_DIGEST=$(acr_digest)
+          if [ -z "$ACR_DIGEST" ]; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            printf '%s' "$ACR_TOKEN" | docker login \
+              --username 00000000-0000-0000-0000-000000000000 --password-stdin "$ACR_REGISTRY"
+            # --prefer-index=false: 기본값은 단일 manifest 를 새 index 로 감싸서 digest 가 달라진다
+            docker buildx imagetools create --prefer-index=false \
+              --tag "$ACR_IMAGE" "ghcr.io/$GHCR_REPOSITORY@$SOURCE_DIGEST"
+            ACR_DIGEST=$(acr_digest)
+            RESULT="copied"
+          else
+            RESULT="already exists"
+          fi
+
+          {
+            echo "### ACR: $RESULT \`$ACR_IMAGE\`"
+            echo "| registry | digest |"
+            echo "| --- | --- |"
+            echo "| GHCR | \`$SOURCE_DIGEST\` |"
+            echo "| ACR | \`${ACR_DIGEST:-없음}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$ACR_DIGEST" = "$SOURCE_DIGEST" ] \
+            || fail "GHCR 과 ACR 의 digest 가 다릅니다 (GHCR $SOURCE_DIGEST, ACR ${ACR_DIGEST:-없음})"
+
+  # 배포 저장소의 image.tag 를 바꾸면 ArgoCD 가 감지해서 rolling update 한다
+  update-manifest:
+    name: update manifest
+    needs: [push, copy-to-acr]
+    # aws-3-deploy 에 차트가 생기기 전에는 건너뛴다
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions: {} # 다른 저장소에는 Deploy key 로만 쓴다
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.DEPLOY_REPO }}
+          ref: main
+          ssh-key: ${{ secrets.DEPLOY_REPO_SSH_KEY }}
+
+      - name: bump image tag
+        env:
+          REPO: ${{ env.ACR_NAME }}.azurecr.io/${{ env.REPOSITORY }}
+          TAG: ${{ needs.push.outputs.tag }}
+          SRC_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+        run: |
+          # yq(mikefarah) 는 ubuntu runner 에 기본 설치. 주석은 유지된다
+          # tag 는 항상 따옴표로 쓴다: 숫자처럼 보이는 SHA(1234567, 1e10000)가 숫자로 읽히지 않게
+          yq -i '.image.repository = strenv(REPO) | .image.tag = strenv(TAG) | .image.tag style="double"' "$VALUES_FILE"
+          git diff --quiet && { echo "변경 없음"; exit 0; }
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(dr-web): image tag $TAG" -m "source: $SRC_URL"
+
+          # 다른 CI의 태그 커밋과 동시에 push 할 때를 대비해 rebase 후 재시도
+          # 마지막 rebase 뒤에도 push 를 한 번 더 시도한다 (push 최대 4번)
+          for i in 1 2 3 4; do
+            git push origin HEAD:main && exit 0
+            [ "$i" -eq 4 ] && break
+            sleep $((i * 3)); git pull --rebase origin main
+          done
+          exit 1

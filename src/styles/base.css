@@ -1,0 +1,47 @@
+* { box-sizing: border-box; }
+body {
+  --mint: #08796b;
+  --line: #dfe8e7;
+  --gray: #546975;
+  margin: 0;
+  background: #fff;
+  color: #192f38;
+  font: 14px/1.55 Arial, "Malgun Gothic", sans-serif;
+  word-break: keep-all;
+}
+
+/* 공통 */
+h1, h2, p { margin: 0; }
+h1 { font-size: 28px; letter-spacing: -1px; }
+h2 { font-size: 16px; }
+p { margin: 15px 0 22px; line-height: 1.8; }
+small, time, .muted { color: var(--gray); font-size: 13px; }
+svg { vertical-align: middle; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.label { color: var(--mint); font: bold 11px monospace; letter-spacing: 1.8px; }
+.mint { color: var(--mint); }
+.red { color: #c13243; }
+.gray { color: var(--gray); }
+section, dialog {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  padding: 21px;
+  color: inherit;
+  box-shadow: 0 5px 20px #153b3510;
+}
+button {
+  cursor: pointer;
+  background: #fff;
+  color: #264440;
+  border: 1px solid #cedddb;
+  border-radius: 8px;
+  font: inherit;
+  font-weight: bold;
+  padding: 10px 16px;
+}
+button:hover { filter: brightness(.96); }
+button:focus-visible { outline: 3px solid #66bfb4; outline-offset: 2px; }
+button:disabled { cursor: default; color: #647780; border-color: #e4ebea; background: #f8faf9; filter: none; }
+.danger:enabled { background: #c13243; border-color: #c13243; color: #fff; }
+.primary { background: var(--mint); border: 0; color: #fff; }
