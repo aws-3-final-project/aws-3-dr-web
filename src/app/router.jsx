@@ -9,4 +9,7 @@ export const router = createBrowserRouter([
     children: [{ index: true, element: <DashboardPage /> }],
   },
   { path: '*', element: <Navigate to="/" replace /> },
-])
+], {
+  // 끝의 / 를 빼야 /admin 과 /admin/ 이 모두 열린다
+  basename: import.meta.env.BASE_URL.replace(/\/$/, ''),
+})

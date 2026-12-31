@@ -15,7 +15,7 @@ const MESSAGES = {
 export async function request(path, options) {
   let response
   try {
-    response = await fetch('/api' + path, {
+    response = await fetch('/drapi' + path, {
       credentials: 'same-origin',
       cache: 'no-store',
       signal: AbortSignal.timeout(10_000),

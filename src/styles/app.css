@@ -8,9 +8,6 @@ header {
   border-bottom: 1px solid var(--line);
 }
 header img { display: block; width: 162px; height: auto; object-fit: contain; }
-nav { display: flex; align-items: center; gap: 2px; padding: 4px; background: #eff5f4; border-radius: 10px; }
-nav button, nav button:disabled { border: 0; background: transparent; color: var(--gray); padding: 8px 16px; }
-nav .on { background: var(--mint); color: #fff; }
 .tag { font: bold 11px monospace; letter-spacing: 1px; color: #8e5b0e; background: #fff4d9; padding: 6px 9px; border-radius: 6px; }
 .tag.live { color: #b73540; background: #fff4f3; }
 

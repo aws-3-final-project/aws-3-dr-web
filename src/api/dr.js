@@ -1,6 +1,6 @@
 import { post, request } from './client'
 
-// 재해 복구 API (/api/dr/**)
+// 재해 복구 API (/drapi/dr/**)
 const http = {
   getStatus: () => request('/dr/status'),
   declareIncident: () => post('/dr/incident'),

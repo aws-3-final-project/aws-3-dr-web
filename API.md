@@ -1,19 +1,19 @@
 # DR 대시보드 API (초안)
 
-`aws-3-dr-web`이 `aws-3-dr-was`를 호출하는 규격입니다. 브라우저는 `/api/*`만 호출하고, nginx가 WAS(`dr-was:8000`)로 전달합니다.
+`aws-3-dr-web`이 `aws-3-dr-was`를 호출하는 규격입니다. 브라우저는 `/drapi/*`만 호출하고, nginx가 WAS(`dr-was:8000`)로 전달합니다.
 
 - 시각은 시간대를 포함한 ISO 8601입니다. 예: `2026-12-30T19:49:40+09:00`
 - 오류는 `application/problem+json`이며, `detail`에 화면에 보여 줄 한국어 문구를 넣습니다.
 - 로그인은 없습니다. `LIVE`를 켜기 전에 Gateway에서 팀 IP만 허용해야 합니다.
-- 다른 사이트에서 보낸 실행 요청을 막기 위해 CSRF 토큰을 씁니다. 변경 요청에는 `GET /api/auth/csrf`가 준 `{ headerName, token }`을 헤더로 붙입니다.
+- 다른 사이트에서 보낸 실행 요청을 막기 위해 CSRF 토큰을 씁니다. 변경 요청에는 `GET /drapi/auth/csrf`가 준 `{ headerName, token }`을 헤더로 붙입니다.
 
 | 메서드 | 경로 | 설명 | 응답 |
 | --- | --- | --- | --- |
-| GET | `/api/dr/status` | 화면에 필요한 상태 전체 | `200` 상태 |
-| POST | `/api/dr/incident` | 장애 선언. 감지되지 않았어도 선언할 수 있음 | `200` 상태 |
-| POST | `/api/dr/steps/{step}/run` | 단계 실행. 실패한 단계는 실패한 작업부터 이어서 재시도 (`step`은 1~5) | `202` 상태 |
-| POST | `/api/dr/reset` | 시연 초기화. `SIMULATION`에서만 허용 | `200` 상태 |
-| GET | `/api/auth/csrf` | CSRF 토큰 | `200` |
+| GET | `/drapi/dr/status` | 화면에 필요한 상태 전체 | `200` 상태 |
+| POST | `/drapi/dr/incident` | 장애 선언. 감지되지 않았어도 선언할 수 있음 | `200` 상태 |
+| POST | `/drapi/dr/steps/{step}/run` | 단계 실행. 실패한 단계는 실패한 작업부터 이어서 재시도 (`step`은 1~5) | `202` 상태 |
+| POST | `/drapi/dr/reset` | 시연 초기화. `SIMULATION`에서만 허용 | `200` 상태 |
+| GET | `/drapi/auth/csrf` | CSRF 토큰 | `200` |
 
 `run`은 작업이 끝나기를 기다리지 않고 바로 응답합니다. 화면은 `status`를 작업 중에는 2초, 그 외에는 5초마다 조회합니다.
 
@@ -69,7 +69,7 @@
 | `recoveredAt` | 3단계 완료 시각. RTO 계산에 씀 |
 | `lastBackupAt` | 장애 시점에 복원할 수 있는 가장 최근 백업 시각. RPO 계산에 씀. 장애 선언 후에는 그 시점 값으로 고정. `null`이면 화면에 "확인 불가" |
 | `logs` | 최신순, 최대 100건 |
-| `noticeUrl` | 안내 페이지(`aws-3-dr-user-web`) 주소. 없으면 `null` |
+| `noticeUrl` | 안내 페이지(`aws-3-dr-user-web`) 주소. 없으면 `null`. 지금은 화면에서 쓰지 않음 |
 | `serverTime` | 응답 시각. 브라우저 시계 오차를 보정하는 데 씀 |
 
 ## 장애 선언

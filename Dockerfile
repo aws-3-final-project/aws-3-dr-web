@@ -17,7 +17,7 @@ RUN apk upgrade --no-cache
 USER 101
 
 COPY nginx.conf /etc/nginx/templates/default.conf.template
-COPY --from=builder /app/dist /usr/share/nginx/html
+COPY --from=builder /app/dist /usr/share/nginx/html/admin
 
 ENV WAS_HOST=dr-was \
     WAS_PORT=8000
